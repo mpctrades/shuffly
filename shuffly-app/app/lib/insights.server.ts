@@ -7,6 +7,7 @@
 // every metric here is "what did Shuffly itself observe," not storefront
 // traffic. Every aggregate is computed here, server-side; the route loader
 // ships only the shaped result, never raw position rows.
+import type { Prisma } from "@prisma/client";
 import db from "../db.server";
 
 export type InsightsRange = "7d" | "30d" | "install";
@@ -41,6 +42,23 @@ export async function recordProductPositions(
   const page1 = productsInOrder.slice(0, pageSize);
   if (page1.length === 0) return;
 
+  // One row per (collection, product, local day) — Update 2. Every metric
+  // reads ProductPosition at day granularity (which products held page 1 on
+  // which days, plus each one's latest availability), so a second run on the
+  // same day only needs to add the products that are new to page 1 today and
+  // refresh the rest. Before hourly schedules a product rarely appeared twice
+  // a day; at 24 runs a day the old row-per-run table grew 24x faster for no
+  // metric's benefit. "Since install" history is untouched.
+  const already = await db.productPosition.findMany({
+    where: { shop, collectionId, dateKey, productGid: { in: page1.map((p) => p.id) } },
+    select: { productGid: true },
+  });
+  if (already.length > 0) {
+    await db.productPosition.deleteMany({
+      where: { shop, collectionId, dateKey, productGid: { in: already.map((r) => r.productGid) } },
+    });
+  }
+
   await db.productPosition.createMany({
     data: page1.map((p, idx) => ({
       shop,
@@ -65,31 +83,64 @@ export async function recordKnownProducts(shop: string, collectionId: string, fu
   if (fullOrder.length === 0) return;
   const now = new Date();
   const existing = await db.productExposure.findMany({
-    where: { shop, collectionId, productGid: { in: fullOrder.map((p) => p.id) } },
-    select: { productGid: true, lastSeenPage1At: true },
+    where: { shop, collectionId },
+    select: { productGid: true, productTitle: true, lastSeenPage1At: true },
   });
   const existingByGid = new Map(existing.map((e) => [e.productGid, e]));
 
-  await db.$transaction(
-    fullOrder.map((p, idx) =>
-      db.productExposure.upsert({
-        where: { shop_collectionId_productGid: { shop, collectionId, productGid: p.id } },
-        update: {
-          productTitle: p.title,
-          ...(idx < pageSize ? { lastSeenPage1At: now, ...(existingByGid.get(p.id)?.lastSeenPage1At ? {} : { firstSeenPage1At: now }) } : {}),
-        },
-        create: {
-          shop,
-          collectionId,
-          productGid: p.id,
-          productTitle: p.title,
-          firstSeenPage1At: idx < pageSize ? now : null,
-          lastSeenPage1At: idx < pageSize ? now : null,
-        },
-      }),
-    ),
-  );
+  // Write only what actually changed. This used to upsert EVERY product in
+  // one transaction — 10,000+ writes for the biggest collections — holding
+  // SQLite's single write lock long enough that webhook handlers queued
+  // behind it timed out (Shopify "Webhook failures", 2026-11-30). On a
+  // typical run only page 1 (pageSize rows) and newly added products need a
+  // write; titles rarely change.
+  const toCreate: Prisma.ProductExposureCreateManyInput[] = [];
+  const toUpdate: Array<{ productGid: string; data: Prisma.ProductExposureUpdateInput }> = [];
+  const seen = new Set<string>();
+  fullOrder.forEach((p, idx) => {
+    if (seen.has(p.id)) return;
+    seen.add(p.id);
+    const onPage1 = idx < pageSize;
+    const prev = existingByGid.get(p.id);
+    if (!prev) {
+      toCreate.push({
+        shop,
+        collectionId,
+        productGid: p.id,
+        productTitle: p.title,
+        firstSeenPage1At: onPage1 ? now : null,
+        lastSeenPage1At: onPage1 ? now : null,
+      });
+      return;
+    }
+    if (!onPage1 && prev.productTitle === p.title) return;
+    toUpdate.push({
+      productGid: p.id,
+      data: {
+        productTitle: p.title,
+        ...(onPage1 ? { lastSeenPage1At: now, ...(prev.lastSeenPage1At ? {} : { firstSeenPage1At: now }) } : {}),
+      },
+    });
+  });
+
+  // Small chunks so the write lock is released between them and other
+  // requests (webhooks especially) can interleave.
+  for (let i = 0; i < toCreate.length; i += WRITE_CHUNK) {
+    await db.productExposure.createMany({ data: toCreate.slice(i, i + WRITE_CHUNK) });
+  }
+  for (let i = 0; i < toUpdate.length; i += WRITE_CHUNK) {
+    await db.$transaction(
+      toUpdate.slice(i, i + WRITE_CHUNK).map(({ productGid, data }) =>
+        db.productExposure.update({
+          where: { shop_collectionId_productGid: { shop, collectionId, productGid } },
+          data,
+        }),
+      ),
+    );
+  }
 }
+
+const WRITE_CHUNK = 200;
 
 // A few minutes' cache per shop+range — this page doesn't need to be live
 // to the second, and the distribution + per-collection queries below touch
@@ -258,20 +309,20 @@ function daysBetweenTurnsFor(rows: Array<{ productGid: string; dateKey: string }
   return { value: median(gaps), hasData: gaps.length > 0 };
 }
 
-/** Standard pairwise-mean-difference form of the Gini coefficient — 0 means
- * perfectly even (every product has the same number of turns), 1 means
- * maximally uneven (one product has every turn, the rest have none). O(n²)
- * is fine here: even a large tracked catalogue is a few hundred products,
- * not the kind of scale that needs a sorted-cumulative-sum shortcut. */
-function giniCoefficient(values: number[]): number {
+/** Gini coefficient — 0 means perfectly even (every product has the same
+ * number of turns), 1 means maximally uneven (one product has every turn, the
+ * rest have none). The sorted form, equal to the pairwise mean difference
+ * Σ|xᵢ−xⱼ| / (2n·Σx) but O(n log n): the values here are every
+ * product-collection pair in the shop, and a few 2,000-product collections
+ * made the pairwise loop hundreds of millions of steps on the event loop. */
+export function giniCoefficient(values: number[]): number {
   const n = values.length;
   const sum = values.reduce((a, b) => a + b, 0);
   if (n === 0 || sum === 0) return 0;
-  let sumAbsDiff = 0;
-  for (let i = 0; i < n; i++) {
-    for (let j = 0; j < n; j++) sumAbsDiff += Math.abs(values[i] - values[j]);
-  }
-  return sumAbsDiff / (2 * n * sum);
+  const sorted = [...values].sort((a, b) => a - b);
+  let weighted = 0;
+  for (let i = 0; i < n; i++) weighted += (2 * (i + 1) - n - 1) * sorted[i];
+  return weighted / (n * sum);
 }
 
 function fairnessLabelFor(score: number): string {
