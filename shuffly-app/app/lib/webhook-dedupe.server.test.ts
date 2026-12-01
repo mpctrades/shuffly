@@ -45,3 +45,15 @@ describe("pruneProcessedWebhooks", () => {
     });
   });
 });
+
+describe("isDuplicateDelivery when the database is slow", () => {
+  it("stops waiting and fails open so the webhook can still be acknowledged", async () => {
+    vi.useFakeTimers();
+    vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    mocks.create.mockReturnValue(new Promise(() => undefined)); // never settles
+    const result = isDuplicateDelivery("wh-slow", "s.myshopify.com", "PRODUCTS_UPDATE");
+    await vi.advanceTimersByTimeAsync(1_500);
+    expect(await result).toBe(false);
+    vi.useRealTimers();
+  });
+});

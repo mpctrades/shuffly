@@ -14,15 +14,32 @@ const RETENTION_MS = 7 * 86_400_000;
  */
 export async function isDuplicateDelivery(webhookId: string | undefined, shop: string, topic: string): Promise<boolean> {
   if (!webhookId) return false;
+  const record = db.processedWebhook
+    .create({ data: { id: webhookId, shop, topic } })
+    .then(() => false)
+    .catch((err: unknown) => {
+      if ((err as { code?: string }).code === "P2002") return true;
+      console.error(`[webhook-dedupe] couldn't record ${topic} ${webhookId}:`, err);
+      return false;
+    });
+  // Shopify gives a webhook only a few seconds to answer. If the database is
+  // busy, don't hold the response hostage to the dedupe insert: fail open
+  // (same as an insert error) and let the insert finish in the background.
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<boolean>((resolve) => {
+    timer = setTimeout(() => {
+      console.warn(`[webhook-dedupe] ${topic} ${webhookId}: database slow, not waiting`);
+      resolve(false);
+    }, DEDUPE_WAIT_MS);
+  });
   try {
-    await db.processedWebhook.create({ data: { id: webhookId, shop, topic } });
-    return false;
-  } catch (err) {
-    if ((err as { code?: string }).code === "P2002") return true;
-    console.error(`[webhook-dedupe] couldn't record ${topic} ${webhookId}:`, err);
-    return false;
+    return await Promise.race([record, timeout]);
+  } finally {
+    clearTimeout(timer);
   }
 }
+
+const DEDUPE_WAIT_MS = 1_500;
 
 export async function pruneProcessedWebhooks(now = new Date()): Promise<number> {
   const result = await db.processedWebhook.deleteMany({

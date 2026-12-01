@@ -7,6 +7,7 @@
 // every metric here is "what did Shuffly itself observe," not storefront
 // traffic. Every aggregate is computed here, server-side; the route loader
 // ships only the shaped result, never raw position rows.
+import type { Prisma } from "@prisma/client";
 import db from "../db.server";
 
 export type InsightsRange = "7d" | "30d" | "install";
@@ -82,31 +83,64 @@ export async function recordKnownProducts(shop: string, collectionId: string, fu
   if (fullOrder.length === 0) return;
   const now = new Date();
   const existing = await db.productExposure.findMany({
-    where: { shop, collectionId, productGid: { in: fullOrder.map((p) => p.id) } },
-    select: { productGid: true, lastSeenPage1At: true },
+    where: { shop, collectionId },
+    select: { productGid: true, productTitle: true, lastSeenPage1At: true },
   });
   const existingByGid = new Map(existing.map((e) => [e.productGid, e]));
 
-  await db.$transaction(
-    fullOrder.map((p, idx) =>
-      db.productExposure.upsert({
-        where: { shop_collectionId_productGid: { shop, collectionId, productGid: p.id } },
-        update: {
-          productTitle: p.title,
-          ...(idx < pageSize ? { lastSeenPage1At: now, ...(existingByGid.get(p.id)?.lastSeenPage1At ? {} : { firstSeenPage1At: now }) } : {}),
-        },
-        create: {
-          shop,
-          collectionId,
-          productGid: p.id,
-          productTitle: p.title,
-          firstSeenPage1At: idx < pageSize ? now : null,
-          lastSeenPage1At: idx < pageSize ? now : null,
-        },
-      }),
-    ),
-  );
+  // Write only what actually changed. This used to upsert EVERY product in
+  // one transaction — 10,000+ writes for the biggest collections — holding
+  // SQLite's single write lock long enough that webhook handlers queued
+  // behind it timed out (Shopify "Webhook failures", 2026-11-30). On a
+  // typical run only page 1 (pageSize rows) and newly added products need a
+  // write; titles rarely change.
+  const toCreate: Prisma.ProductExposureCreateManyInput[] = [];
+  const toUpdate: Array<{ productGid: string; data: Prisma.ProductExposureUpdateInput }> = [];
+  const seen = new Set<string>();
+  fullOrder.forEach((p, idx) => {
+    if (seen.has(p.id)) return;
+    seen.add(p.id);
+    const onPage1 = idx < pageSize;
+    const prev = existingByGid.get(p.id);
+    if (!prev) {
+      toCreate.push({
+        shop,
+        collectionId,
+        productGid: p.id,
+        productTitle: p.title,
+        firstSeenPage1At: onPage1 ? now : null,
+        lastSeenPage1At: onPage1 ? now : null,
+      });
+      return;
+    }
+    if (!onPage1 && prev.productTitle === p.title) return;
+    toUpdate.push({
+      productGid: p.id,
+      data: {
+        productTitle: p.title,
+        ...(onPage1 ? { lastSeenPage1At: now, ...(prev.lastSeenPage1At ? {} : { firstSeenPage1At: now }) } : {}),
+      },
+    });
+  });
+
+  // Small chunks so the write lock is released between them and other
+  // requests (webhooks especially) can interleave.
+  for (let i = 0; i < toCreate.length; i += WRITE_CHUNK) {
+    await db.productExposure.createMany({ data: toCreate.slice(i, i + WRITE_CHUNK) });
+  }
+  for (let i = 0; i < toUpdate.length; i += WRITE_CHUNK) {
+    await db.$transaction(
+      toUpdate.slice(i, i + WRITE_CHUNK).map(({ productGid, data }) =>
+        db.productExposure.update({
+          where: { shop_collectionId_productGid: { shop, collectionId, productGid } },
+          data,
+        }),
+      ),
+    );
+  }
 }
+
+const WRITE_CHUNK = 200;
 
 // A few minutes' cache per shop+range — this page doesn't need to be live
 // to the second, and the distribution + per-collection queries below touch
